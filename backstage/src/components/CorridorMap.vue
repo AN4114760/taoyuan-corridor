@@ -13,6 +13,8 @@ import { GRADE_COLOR, LEVEL_COLOR, LEVEL_LABEL } from '@/types'
 
 export interface OverlayPoint { id: string; lat: number; lng: number; color: string; popup?: string }
 export interface Overlay { key: string; name: string; color: string; points: OverlayPoint[]; visible?: boolean }
+/** 折線（例如錄影的 GPS 軌跡）；fit 為 true 時地圖移到這條線 */
+export interface MapLine { key: string; points: [number, number][]; color: string; weight?: number; dash?: string; fit?: boolean }
 
 const props = withDefaults(defineProps<{
   segments: Segment[]
@@ -25,7 +27,10 @@ const props = withDefaults(defineProps<{
   siteId: string
   /** 使用者目前位置（藍點＋精度圈） */
   userPos?: { lat: number; lng: number; accuracy: number } | null
-}>(), { features: () => [], colorBy: 'level', overlays: () => [], pickMode: false, picked: null, selectedId: null, userPos: null })
+  lines?: MapLine[]
+  /** 目前位置游標（例如影片播放到的位置） */
+  cursor?: { lat: number; lng: number } | null
+}>(), { features: () => [], colorBy: 'level', overlays: () => [], pickMode: false, picked: null, selectedId: null, userPos: null, lines: () => [], cursor: null })
 
 const emit = defineEmits<{
   (e: 'select-segment', id: string | null): void
@@ -41,6 +46,8 @@ const featureLayers: L.Layer[] = []
 const overlayLayers = new Map<string, L.LayerGroup>()
 let pickMarker: L.Marker | null = null
 let userLayer: L.LayerGroup | null = null
+let lineLayer: L.LayerGroup | null = null
+let cursorMarker: L.CircleMarker | null = null
 let fitted = false
 
 const ICONS = import.meta.glob('../../../icons/*.svg', { eager: true, query: '?url', import: 'default' }) as Record<string, string>
@@ -168,6 +175,25 @@ function drawUser() {
   ]).addTo(map)
 }
 
+function drawLines() {
+  lineLayer?.remove()
+  lineLayer = L.layerGroup(props.lines.filter((l) => l.points.length).map((l) =>
+    L.polyline(l.points, { color: l.color, weight: l.weight ?? 4, opacity: 0.9, dashArray: l.dash, interactive: false }))).addTo(map)
+  const fit = props.lines.find((l) => l.fit && l.points.length > 1)
+  if (fit) map.fitBounds(L.latLngBounds(fit.points), { padding: [30, 30], maxZoom: 19 })
+}
+
+function drawCursor() {
+  const c = props.cursor
+  if (!c) { cursorMarker?.remove(); cursorMarker = null; return }
+  if (!cursorMarker) {
+    cursorMarker = L.circleMarker([c.lat, c.lng], { radius: 9, color: '#fff', weight: 3, fillColor: '#F08A24', fillOpacity: 1, interactive: false }).addTo(map)
+  } else cursorMarker.setLatLng([c.lat, c.lng])
+  cursorMarker.bringToFront()
+  // 游標跑出畫面時跟過去
+  if (!map.getBounds().pad(-0.1).contains([c.lat, c.lng])) map.panTo([c.lat, c.lng], { animate: true })
+}
+
 onMounted(() => {
   map = L.map(el.value!, { zoomControl: false, maxZoom: 20 }).setView([24.9772, 121.2692], 16)
   L.control.zoom({ position: 'bottomright' }).addTo(map)
@@ -179,7 +205,7 @@ onMounted(() => {
     if (props.pickMode) emit('pick', { lat: e.latlng.lat, lng: e.latlng.lng })
     else emit('select-segment', null)
   })
-  drawSegments(); drawFeatures(); drawOverlays(); drawPicked(); drawUser()
+  drawSegments(); drawFeatures(); drawOverlays(); drawPicked(); drawUser(); drawLines(); drawCursor()
 })
 onBeforeUnmount(() => map?.remove())
 
@@ -188,6 +214,8 @@ watch(() => props.features, drawFeatures)
 watch(() => props.overlays, drawOverlays, { deep: true })
 watch(() => props.picked, drawPicked)
 watch(() => props.userPos, drawUser)
+watch(() => props.lines, drawLines)
+watch(() => props.cursor, drawCursor)
 
 defineExpose({ flyTo: (lat: number, lng: number, z = 18) => map.flyTo([lat, lng], z) })
 </script>

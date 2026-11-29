@@ -25,10 +25,13 @@ const isHospital = ['==', ['get', 'subclass'], 'hospital']
 
 type StyleLayer = { id: string; type: string; layout?: Record<string, unknown>; [k: string]: unknown }
 
-export async function addBasemap(map: L.Map, siteId: string) {
-  // 沒有 WebGL（舊裝置、部分無頭瀏覽器）時直接丟錯，讓呼叫端改用點陣底圖，避免半初始化的圖層一直報錯
+export function hasWebGL() {
   const c = document.createElement('canvas')
-  if (!(c.getContext('webgl2') || c.getContext('webgl'))) throw new Error('此瀏覽器不支援 WebGL')
+  return !!(c.getContext('webgl2') || c.getContext('webgl'))
+}
+
+/** 底圖樣式（Leaflet 版與可旋轉的 MapLibre 地圖共用） */
+export async function buildStyle(siteId: string) {
   const style = await fetch('https://tiles.openfreemap.org/styles/positron').then((r) => r.json())
   style.layers = (style.layers as StyleLayer[]).filter((l) => !['airport', 'highway-shield-us-interstate', 'road_shield_us'].includes(l.id))
   for (const l of style.layers as StyleLayer[]) {
@@ -52,6 +55,13 @@ export async function addBasemap(map: L.Map, siteId: string) {
             'text-max-width': 8, 'symbol-sort-key': ['case', isHospital, 0, 1] },
           paint: { 'text-color': '#9f1d24', ...HALO } }]),
   )
+  return style
+}
+
+export async function addBasemap(map: L.Map, siteId: string) {
+  // 沒有 WebGL（舊裝置、部分無頭瀏覽器）時直接丟錯，讓呼叫端改用點陣底圖，避免半初始化的圖層一直報錯
+  if (!hasWebGL()) throw new Error('此瀏覽器不支援 WebGL')
+  const style = await buildStyle(siteId)
   const layer = (L as unknown as { maplibreGL(o: object): L.Layer }).maplibreGL({
     style,
     attribution: '<a href="https://openfreemap.org">OpenFreeMap</a> © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',

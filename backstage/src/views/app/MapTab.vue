@@ -1,22 +1,51 @@
 <script setup lang="ts">
 // 志工：全螢幕地圖 → 點路段看資訊 → 在路段 50m 內才能「開始走這段」→ 走訪頁填回饋
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 
 import CorridorMap from '@/components/CorridorMap.vue'
+import RotatableMap from '@/components/RotatableMap.vue'
+import { hasWebGL } from '@/lib/basemap'
+import { heading, startHeading, stopHeading } from '@/lib/heading'
 import UiIcon from '@/components/UiIcon.vue'
 import { distanceToSegment } from '@/lib/geo'
 import { formatDistance, GEO_MESSAGE, useGeo, walkingUrl } from '@/lib/geolocation'
 import { SITE_ID, useData } from '@/stores/data'
 import { TEAM_SEGMENTS } from '@/lib/scene/config'
-import { useWalk, WALK_START_RADIUS_M } from '@/stores/walk'
+import { SKIP_WALK_CHECK, useWalk, WALK_START_RADIUS_M } from '@/stores/walk'
 import { LEVEL_COLOR, LEVEL_LABEL, type Segment } from '@/types'
 
 const data = useData()
 const walk = useWalk()
 const router = useRouter()
 const { status, pos, retry } = useGeo()
-const map = ref<InstanceType<typeof CorridorMap>>()
+const map = ref<InstanceType<typeof CorridorMap> | InstanceType<typeof RotatableMap>>()
+// 有 WebGL 用可旋轉的 MapLibre 地圖（兩指旋轉＋指北針）；沒有就用原本的 Leaflet 地圖
+const rotatable = hasWebGL()
+
+// ---- 指北針：顯示目前方位；點一下 → 轉回正北；已是正北 → 跟著手機方向旋轉；再點 → 停止並轉回正北 ----
+const bearing = ref(0)
+const following = ref(false)
+const rmap = () => (rotatable ? (map.value as InstanceType<typeof RotatableMap> | undefined) : undefined)
+function onRotate(b: number, userRotate: boolean) {
+  bearing.value = b
+  if (userRotate && following.value) stopFollow(false)
+}
+function stopFollow(north = true) {
+  following.value = false
+  stopHeading()
+  if (north) rmap()?.resetNorth()
+}
+async function onCompass() {
+  if (following.value) return stopFollow()
+  if (Math.abs(bearing.value) > 1) return rmap()?.resetNorth()
+  if (!(await startHeading())) return say('這台裝置沒有方向感測器（或未允許），可以用兩指旋轉地圖')
+  following.value = true
+  say('地圖會跟著手機方向旋轉，再點一次指北針停止')
+  if (pos.value) map.value?.flyTo(pos.value.lat, pos.value.lng)
+}
+watch(heading, (h) => { if (following.value && h != null) rmap()?.setBearing(h, pos.value ?? undefined) })
+onBeforeUnmount(() => { if (following.value) stopHeading() })
 const loadError = ref<string | null>(null)
 onMounted(() => data.loadPublic().catch((e) => { loadError.value = e.message }))
 
@@ -25,7 +54,7 @@ const showList = ref(false)
 const seg = computed(() => (selectedId.value ? data.segmentById.get(selectedId.value) ?? null : null))
 const distTo = (s: Segment) => (pos.value ? distanceToSegment(pos.value.lat, pos.value.lng, s) : null)
 const dist = computed(() => (seg.value ? distTo(seg.value) : null))
-const canStart = computed(() => dist.value != null && dist.value <= WALK_START_RADIUS_M)
+const canStart = computed(() => SKIP_WALK_CHECK ? !!seg.value : dist.value != null && dist.value <= WALK_START_RADIUS_M)
 const walking = computed(() => (walk.current ? data.segmentById.get(walk.current.segId) ?? null : null))
 
 // 建議優先走訪：模組一判為嚴重／需注意，有定位時由近到遠
@@ -46,13 +75,19 @@ function say(m: string) {
 }
 function goTask() {
   if (walk.current) return router.push(`/app/scene/${encodeURIComponent(walk.current.segId)}`)
+  if (SKIP_WALK_CHECK && !pos.value) {
+    const first = tasks.value.find((s) => TEAM_SEGMENTS.includes(s.id)) ?? tasks.value[0]
+    if (!first) return say('目前沒有任務')
+    select(first.id)
+    return start()
+  }
   if (!pos.value) { retry(); return say('正在取得你的位置，請稍候再按一次') }
   const ranked = tasks.value.map((s) => ({ s, d: distTo(s)! })).sort((a, b) => a.d - b.d
     || Number(TEAM_SEGMENTS.includes(b.s.id)) - Number(TEAM_SEGMENTS.includes(a.s.id)))
   const near = ranked[0]
   if (!near) return say('目前沒有任務')
   select(near.s.id)
-  if (near.d <= WALK_START_RADIUS_M) return start()
+  if (SKIP_WALK_CHECK || near.d <= WALK_START_RADIUS_M) return start()
   map.value?.flyTo(near.s.centroid.lat, near.s.centroid.lng)
   say(`最近的任務：${near.s.road_name || '未命名道路'}，距離 ${formatDistance(near.d)}`)
 }
@@ -71,10 +106,13 @@ function centerOnMe() {
 }
 
 function start() {
-  if (!seg.value || !pos.value || !canStart.value) return
+  if (!seg.value || !canStart.value) return
+  // 測試模式沒有定位時，以路段中心當作開始位置
+  const at = pos.value ?? (SKIP_WALK_CHECK ? { ...seg.value.centroid, accuracy: 0 } : null)
+  if (!at) return
   walk.start({
-    segId: seg.value.id, startedAt: new Date().toISOString(), startLat: pos.value.lat, startLng: pos.value.lng,
-    startDistanceM: dist.value!, startAccuracyM: pos.value.accuracy,
+    segId: seg.value.id, startedAt: new Date().toISOString(), startLat: at.lat, startLng: at.lng,
+    startDistanceM: dist.value ?? 0, startAccuracyM: at.accuracy,
   })
   router.push(`/app/scene/${encodeURIComponent(seg.value.id)}`)
 }
@@ -83,14 +121,19 @@ function start() {
 <template>
   <div class="map-tab">
     <p v-if="loadError" class="err pad">{{ loadError }}</p>
-    <CorridorMap v-else-if="data.segments.length" ref="map" :segments="data.segments" :features="data.features" :site-id="SITE_ID"
-      :selected-id="selectedId" :user-pos="pos" @select-segment="select" />
+    <template v-else-if="data.segments.length">
+      <RotatableMap v-if="rotatable" ref="map" :segments="data.segments" :features="data.features" :site-id="SITE_ID"
+        :selected-id="selectedId" :user-pos="pos" @select-segment="select" @rotate="onRotate" @user-move="following && stopFollow(false)" />
+      <CorridorMap v-else ref="map" :segments="data.segments" :features="data.features" :site-id="SITE_ID"
+        :selected-id="selectedId" :user-pos="pos" @select-segment="select" />
+    </template>
 
     <div class="top">
       <div v-if="walking" class="chip-card walking" @click="router.push(`/app/scene/${encodeURIComponent(walking.id)}`)">
         <img class="chip-frog" src="/frog/talk.png" alt="" />正在走：<b>{{ walking.road_name || '未命名道路' }}</b>　繼續 ›
       </div>
       <div v-else class="chip-card">點地圖上的路段，選一段去走</div>
+      <div v-if="SKIP_WALK_CHECK" class="chip-card test">測試模式：不檢查位置，任何路段都可以開始</div>
       <div v-if="GEO_MESSAGE[status]" class="chip-card warn">
         {{ GEO_MESSAGE[status] }}
         <button v-if="status === 'denied' || status === 'unavailable'" @click="retry">重試</button>
@@ -100,6 +143,12 @@ function start() {
     <div class="fabs">
       <button class="fab" aria-label="建議路段清單" @click="showList = !showList; selectedId = null"><UiIcon name="menu" /></button>
       <button class="fab" aria-label="移到我的位置" @click="centerOnMe">◎</button>
+      <button v-if="rotatable" class="fab compass" :class="{ on: following }" :aria-label="following ? '停止跟隨手機方向' : '指北針'" @click="onCompass">
+        <svg viewBox="0 0 24 24" width="28" height="28" :style="{ transform: `rotate(${-bearing}deg)` }">
+          <path d="M12 2.5 15.5 12h-7Z" fill="#DC2626" stroke="#fff" stroke-width="1" stroke-linejoin="round" /><path d="M12 21.5 8.5 12h7Z" fill="#fff" />
+          <text x="12" y="10.4" text-anchor="middle" font-size="5.2" font-weight="700" fill="#fff">N</text>
+        </svg>
+      </button>
     </div>
 
     <button v-if="!seg && !showList" class="frog-task" :class="{ walking: !!walking }" aria-label="前往任務" @click="goTask">
@@ -120,7 +169,8 @@ function start() {
       <p v-if="seg.kind === 'sidewalk'" class="muted">寬 {{ seg.width_m ?? '–' }} m・淨寬 {{ seg.net_width_m ?? '–' }} m・斜坡 {{ seg.ramps ?? '–' }} 處</p>
 
       <div class="dist" :class="{ ok: canStart }">
-        <template v-if="dist == null">尚未取得你的位置</template>
+        <template v-if="SKIP_WALK_CHECK">測試模式：不檢查位置，可以直接開始</template>
+        <template v-else-if="dist == null">尚未取得你的位置</template>
         <template v-else-if="canStart"><UiIcon name="check" :size="16" /> 你在路段附近（{{ formatDistance(dist) }}），可以開始</template>
         <template v-else>距離這段路 {{ formatDistance(dist) }}，需在 {{ WALK_START_RADIUS_M }} m 內才能開始</template>
         <small v-if="pos" class="muted block">定位精度約 {{ Math.round(pos.accuracy) }} m</small>
@@ -129,6 +179,7 @@ function start() {
         <a class="btn" :href="walkingUrl(seg.centroid, pos)" target="_blank" rel="noreferrer">導航前往</a>
         <button class="primary" :disabled="!canStart" @click="start">開始走這段</button>
       </div>
+      <button class="preview" @click="router.push(`/app/record/${encodeURIComponent(seg.id)}`)"><UiIcon name="camera" :size="16" /> 錄影這段（可以提早開始錄）</button>
       <button v-if="seg.kind === 'sidewalk'" class="preview" @click="router.push(`/app/scene/${encodeURIComponent(seg.id)}?demo=1`)">預覽走路畫面（示範，不需在現場）</button>
     </section>
 
@@ -153,9 +204,12 @@ function start() {
 .top { position: absolute; z-index: 1000; top: calc(10px + env(safe-area-inset-top)); left: 10px; right: 64px; display: flex; flex-direction: column; gap: 6px; }
 .chip-card { background: var(--card); border-radius: 12px; padding: 8px 12px; box-shadow: 0 1px 6px rgba(0, 0, 0, .18); font-size: 14px; }
 .chip-card.walking { background: var(--primary); color: #fff; cursor: pointer; }
+.chip-card.test { background: #fde7e7; color: #a11c1c; font-size: 13px; font-weight: 600; }
 .chip-card.warn { background: #fff4d6; color: #8a5a00; font-size: 13px; display: flex; gap: 8px; align-items: center; justify-content: space-between; }
 .fabs { position: absolute; z-index: 1000; top: calc(64px + env(safe-area-inset-top)); right: 10px; display: flex; flex-direction: column; gap: 8px; }
-.fab { display: flex; align-items: center; justify-content: center; color: #22292F; width: 46px; height: 46px; border-radius: 50%; border: 0; background: var(--card); box-shadow: 0 1px 6px rgba(0, 0, 0, .25); font-size: 20px; padding: 0; }
+.fab.compass svg { transition: transform .15s linear; }
+.fab.compass.on { background: var(--primary); }
+.fab { display: flex; align-items: center; justify-content: center; color: #22292F; width: 46px; height: 46px; border-radius: 50%; border: 0; box-shadow: 0 1px 6px rgba(0, 0, 0, .25); font-size: 20px; padding: 0; background: #F08A24; }
 .sheet { position: absolute; z-index: 1100; left: 0; right: 0; bottom: 0; max-height: 70%; overflow-y: auto; background: var(--card); border-radius: 18px 18px 0 0; box-shadow: 0 -2px 14px rgba(0, 0, 0, .2); padding: 16px 16px 18px; display: flex; flex-direction: column; gap: 8px; }
 @media (min-width: 720px) { .sheet { left: auto; right: 12px; bottom: 12px; width: 380px; border-radius: 18px; } }
 .sheet p { margin: 0; }

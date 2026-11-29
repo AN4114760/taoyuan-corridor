@@ -16,7 +16,8 @@ import { loadTraffic } from '@/lib/scene/vehicles'
 import { avoidX, drawScene, type Hit, type Pin, type SceneAssets } from '@/lib/scene/render'
 import { useAuth } from '@/stores/auth'
 import { SITE_ID, useData } from '@/stores/data'
-import { useWalk } from '@/stores/walk'
+import { SKIP_WALK_CHECK, useWalk } from '@/stores/walk'
+import { AlongTracker } from '@/lib/scene/track'
 import { CATEGORIES, type Category, LEVEL_COLOR, type Moment } from '@/types'
 
 const route = useRoute()
@@ -31,6 +32,8 @@ const seg = computed(() => data.segmentById.get(segId) ?? null)
 const started = computed(() => (walk.current?.segId === segId ? walk.current : null))
 /** 實地模式：已在地圖上通過 50m 定位檢查；否則為示範模式（不送出） */
 const live = ref(false) // 進入頁面時決定，送出後（walk 清掉）不再改變
+/** 青蛙跟著 GPS 走；本機測試模式（SKIP_WALK_CHECK）改為自動前進，但照樣可以送出 */
+const followGps = computed(() => live.value && !SKIP_WALK_CHECK)
 
 const path = shallowRef<SegPath | null>(null)
 const scene = shallowRef<Scene | null>(null)
@@ -55,6 +58,17 @@ function setup() {
 }
 watch(seg, setup)
 
+// 實地：GPS 經過精度檢查、跳點檢查、濾波與 2m 死區後，才成為青蛙的目標位置（見 lib/scene/track.ts）
+const tracker = new AlongTracker()
+const gpsTarget = ref<number | null>(null)
+const gpsQuality = ref<'ok' | 'poor'>('ok')
+watch([pos, path], ([p, sp]) => {
+  if (!followGps.value || !p || !sp) return
+  const r = tracker.update(sp.project(p).s, p.accuracy, Date.now())
+  gpsTarget.value = r.target
+  gpsQuality.value = r.quality
+}, { immediate: true })
+
 // ---- 沿路紀錄 ----
 const moments = reactive<Moment[]>([])
 interface AnomalyDraft { category: Category; note: string; files: File[]; previews: string[]; lat: number; lng: number; along: number; hotspotId?: string }
@@ -68,7 +82,7 @@ const pins = computed<Pin[]>(() => {
 })
 const here = () => {
   const ll = path.value!.at(along.value)
-  return live.value && pos.value ? { lat: pos.value.lat, lng: pos.value.lng } : ll
+  return followGps.value && pos.value ? { lat: pos.value.lat, lng: pos.value.lng } : ll
 }
 
 // ---- 青蛙對話：標注點、沿路詢問 ----
@@ -239,11 +253,11 @@ function tick(now: number) {
   if (!sc || !p || !c || !W) return
   // 前進：實地追 GPS（限速、平滑）；預覽用模擬定位（步行速度自動前進），走到未回答的標注點前會停下來等
   let target = along.value
-  if (live.value && pos.value) target = Math.max(0, Math.min(length.value, p.project(pos.value).s))
-  else if (!live.value && !sheet.value && !mapFull.value) target = along.value + SIM_SPEED * dt
-  if (!live.value && nearHotspot.value) target = Math.min(target, nearHotspot.value.s - 1.8)
+  if (followGps.value && gpsTarget.value != null) target = Math.max(0, Math.min(length.value, gpsTarget.value))
+  else if (!followGps.value && !sheet.value && !mapFull.value) target = along.value + SIM_SPEED * dt
+  if (!followGps.value && nearHotspot.value) target = Math.min(target, nearHotspot.value.s - 1.8)
   target = Math.min(target, length.value)
-  const vmax = live.value ? 1.6 : SIM_SPEED
+  const vmax = followGps.value ? 1.6 : SIM_SPEED
   const step = Math.max(-vmax * dt, Math.min(vmax * dt, target - along.value))
   along.value = Math.max(0, along.value + step)
   moving.value = Math.abs(step) > 0.02 * dt * 10
@@ -359,7 +373,8 @@ onBeforeUnmount(() => {
       <button class="x" aria-label="離開" @click="leave">×</button>
     </header>
     <div v-show="!mapFull" class="mode" :class="{ live }">
-      <template v-if="live"><UiIcon name="pin" :size="13" /> 實地走訪・{{ geoStatus === 'tracking' && pos ? `定位精度 ${Math.round(pos.accuracy)} m` : '定位中…' }}</template>
+      <template v-if="live && SKIP_WALK_CHECK"><UiIcon name="pin" :size="13" /> 測試模式・青蛙自動前進，可以送出</template>
+      <template v-else-if="live"><UiIcon name="pin" :size="13" /> 實地走訪・{{ geoStatus !== 'tracking' || !pos ? '定位中…' : gpsQuality === 'poor' ? `定位不穩（${Math.round(pos.accuracy)} m），青蛙先停一下` : `定位精度 ${Math.round(pos.accuracy)} m` }}</template>
       <template v-else>預覽：模擬定位自動前進・不會送出</template>
     </div>
 

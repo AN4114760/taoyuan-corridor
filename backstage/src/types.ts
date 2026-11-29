@@ -190,6 +190,12 @@ export interface Video {
   downloadUrl: string         // Firebase 下載網址（播放用）
   processing: VideoProcessing // 後台處理狀態（由管理者更新）
   adminNote?: string
+  segId?: string              // 拍攝的路段
+  source?: 'camera' | 'file'  // App 即時錄影／選擇既有檔案
+  durationS?: number          // 影片長度（秒；即時錄影才有）
+  clip?: { start: number; end: number } // 依 GPS 軌跡自動選出的路段片段（秒）
+  trackPoints?: number        // GPS 軌跡點數（軌跡另以 /api/videos/:id/track 取得）
+  where?: { lat: number; lng: number } // 地圖標示位置（片段中間的軌跡點）
 }
 
 export type FeatureType =

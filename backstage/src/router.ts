@@ -20,7 +20,9 @@ export const router = createRouter({
         { path: 'map', component: () => import('./views/app/MapTab.vue'), meta: { title: '地圖', need: 'volunteer' } },
         { path: 'scene/:segId', component: () => import('./views/app/WalkScene.vue'), meta: { title: '走路模式', need: 'volunteer', hideTabs: true } },
         { path: 'walk/:segId', component: () => import('./views/app/WalkView.vue'), meta: { title: '走訪回饋', need: 'volunteer', hideTabs: true } },
-        { path: 'upload', component: () => import('./views/app/UploadTab.vue'), meta: { title: '錄影上傳', need: 'recorder' } },
+        // 影片：志工與錄影人員都可以（先選路段，再即時錄影或選擇檔案）
+        { path: 'upload', component: () => import('./views/app/UploadTab.vue'), meta: { title: '影片', need: 'member' } },
+        { path: 'record/:segId', component: () => import('./views/app/RecordView.vue'), meta: { title: '錄影', need: 'member', hideTabs: true } },
         { path: 'records', component: () => import('./views/app/RecordsTab.vue'), meta: { title: '紀錄' } },
         { path: 'records/feedback/:id', component: () => import('./views/app/FeedbackDetail.vue'), meta: { title: '紀錄' } },
         { path: 'me', component: () => import('./views/app/MeTab.vue'), meta: { title: '我的' } },
@@ -52,7 +54,8 @@ router.beforeEach(async (to) => {
   await auth.init()
   if (to.meta.guest) return auth.user ? auth.home : true
   if (!auth.user) return { path: '/login', query: { redirect: to.fullPath } }
-  if ((to.meta.need === 'volunteer' && !auth.isVolunteer) || (to.meta.need === 'recorder' && !auth.isRecorder)) {
+  if ((to.meta.need === 'volunteer' && !auth.isVolunteer) || (to.meta.need === 'recorder' && !auth.isRecorder)
+    || (to.meta.need === 'member' && auth.pending)) {
     return auth.home === to.path ? true : auth.home
   }
   return true

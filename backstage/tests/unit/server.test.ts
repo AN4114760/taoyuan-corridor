@@ -150,16 +150,30 @@ describe('志工回饋', () => {
 })
 
 describe('錄影上傳紀錄', () => {
-  it('志工身分（role 1）不能登記影片；改成 3 之後可以', async () => {
-    expect((await call('me/videos', { method: 'POST', body: json(video), token })).status).toBe(403)
-    await call(`users/${userId}`, { method: 'PATCH', body: json({ role: 3 }), pin: PIN })
-    const r = await call('me/videos', { method: 'POST', body: json(video), token })
+  const track = [0, 1000, 2000, 3000, 4000].map((t, i) => ({ t, lat: 24.977 + i * 1e-5, lng: 121.269, acc: 6.4 }))
+  const camera = { ...video, fileName: 'walk.webm', contentType: 'video/webm', segId: 'taoyuan_hospital-sw009', source: 'camera', durationS: 4.2, clip: { start: 1, end: 3 }, track }
+  it('志工（role 1）可以用 App 錄影上傳：記錄路段、片段、GPS 軌跡', async () => {
+    const r = await call('me/videos', { method: 'POST', body: json(camera), token })
     expect(r.status).toBe(201)
-    expect(await r.json()).toMatchObject({ recorderName: '小林', processing: 'pending' })
+    const v = await r.json()
+    expect(v).toMatchObject({ recorderName: '小林', processing: 'pending', segId: 'taoyuan_hospital-sw009', source: 'camera', clip: { start: 1, end: 3 }, trackPoints: 5 })
+    expect(v.where).toEqual({ lat: track[2].lat, lng: track[2].lng }) // 片段中間的軌跡點
+    expect(v.track).toBeUndefined() // 軌跡另存，不放在影片紀錄
+    const mine = await (await call(`me/videos/${v.id}/track`, { token })).json()
+    expect(mine).toHaveLength(5)
+    expect(mine[0]).toEqual({ t: 0, lat: 24.977, lng: 121.269, acc: 6 })
+    await call(`users/${userId}`, { method: 'PATCH', body: json({ role: 3 }), pin: PIN })
   })
   it('格式錯誤 → 400', async () => {
     const r = await call('me/videos', { method: 'POST', body: json({ ...video, contentType: 'image/png', storagePath: '../x' }), token })
     expect((await r.json()).error).toMatch(/contentType.*storagePath/)
+    const bad = await call('me/videos', { method: 'POST', body: json({ ...camera, segId: 'nope', clip: { start: 5, end: 2 }, track: [{ t: -1 }] }), token })
+    expect((await bad.json()).error).toMatch(/segId.*clip.*track/)
+  })
+  it('後台取得軌跡要 PIN', async () => {
+    const [v] = await (await call('videos', { pin: PIN })).json()
+    expect((await call(`videos/${v.id}/track`)).status).toBe(401)
+    expect(await (await call(`videos/${v.id}/track`, { pin: PIN })).json()).toHaveLength(5)
   })
   it('後台更新處理狀態，錄影人員看得到', async () => {
     expect((await call('videos')).status).toBe(401)

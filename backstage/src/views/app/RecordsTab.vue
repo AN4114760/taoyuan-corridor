@@ -4,6 +4,7 @@ import { computed, onMounted, ref } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 
 import { api } from '@/lib/api'
+import { fmtClock } from '@/lib/clip'
 import { useAuth } from '@/stores/auth'
 import { useData } from '@/stores/data'
 import { type Feedback, FEEDBACK_STATUS, LEVEL_COLOR, type Video, VIDEO_PROCESSING } from '@/types'
@@ -18,7 +19,7 @@ const feedback = ref<Feedback[] | null>(null)
 const videos = ref<Video[] | null>(null)
 const error = ref<string | null>(null)
 const showFeedback = computed(() => auth.isVolunteer || !!feedback.value?.length)
-const showVideos = computed(() => auth.isRecorder || !!videos.value?.length)
+const showVideos = computed(() => !auth.pending || !!videos.value?.length)
 const tab = computed(() => (route.query.tab === 'videos' || !showFeedback.value ? 'videos' : 'feedback'))
 const setTab = (t: string) => router.replace({ query: t === 'videos' ? { tab: t } : {} })
 const playing = ref<string | null>(null)
@@ -62,9 +63,10 @@ const segOf = (id: string) => data.segmentById.get(id)
       <p v-else-if="!videos.length" class="card muted">還沒有上傳紀錄，<RouterLink to="/app/upload">去上傳</RouterLink></p>
       <div v-for="v in videos" v-else :key="v.id" class="card video">
         <div class="row nowrap">
-          <b class="grow name">{{ v.fileName }}</b>
+          <b class="grow name">{{ v.segId && segOf(v.segId) ? segOf(v.segId)!.road_name || '未命名道路' : v.fileName }}</b>
           <span class="chip" :class="`p-${v.processing}`">{{ VIDEO_PROCESSING[v.processing] }}</span>
         </div>
+        <small v-if="v.segId" class="muted">{{ v.source === 'camera' ? 'App 錄影' : '檔案' }}{{ v.clip ? `・路段片段 ${fmtClock(v.clip.start)}–${fmtClock(v.clip.end)}` : '' }}{{ v.trackPoints ? `・GPS ${v.trackPoints} 點` : '' }}</small>
         <small class="muted">上傳 {{ fmt(v.uploadedAt) }}・拍攝 {{ fmt(v.recordedAt) }}・{{ fmtSize(v.sizeBytes) }}</small>
         <small v-if="v.note">備註：{{ v.note }}</small>
         <small v-if="v.adminNote" class="admin-note">研究團隊：{{ v.adminNote }}</small>

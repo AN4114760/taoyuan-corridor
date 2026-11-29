@@ -7,6 +7,7 @@
 //   backstage/data/feedback.json                                志工回饋（含 base64 照片，不進 git）
 //   backstage/data/users.json                                   App 帳號（手機號碼＋密碼雜湊、身分 role）
 //   backstage/data/videos.json                                  錄影上傳紀錄（影片檔本身在 Firebase Storage）
+//   backstage/data/tracks/<影片 id>.json                        即時錄影的 GPS 軌跡
 //   data/outputs/<site>_integrated.geojson、_priorities.csv     module4/integrate.py 輸出
 import { execFile } from 'node:child_process'
 import { createHmac, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto'
@@ -32,6 +33,8 @@ const canRecord = (role) => role === 2 || role === 3
 /** 開始走一段路時，與路段的距離上限（公尺） */
 export const WALK_START_RADIUS_M = 50
 const PROCESSING = ['pending', 'processing', 'processed', 'unusable']
+const VIDEO_SOURCES = ['camera', 'file']
+const MAX_TRACK_POINTS = 4 * 3600 // 每秒一點，最多 4 小時
 const TOKEN_DAYS = 30
 const BACKUPS_KEPT = 30
 const scryptAsync = promisify(scrypt)
@@ -55,7 +58,7 @@ class HttpError extends Error {
 /** 建立伺服器（測試時可指定 root、pin、secret） */
 //   dataDir：可寫入的資料夾（雲端部署時指到掛載的 Cloud Storage），outDir：模組四輸出
 export function createApp({ root = resolve(HERE, '..'), site = 'taoyuan_hospital', pin, python, dist = join(HERE, 'dist'), tls, secret,
-  dataDir = join(root, 'backstage/data'), outDir = join(root, 'data/outputs') } = {}) {
+  dataDir = join(root, 'backstage/data'), outDir = join(root, 'data/outputs'), skipWalkCheck = false } = {}) {
   const P = {
     severity: join(root, 'data/outputs', `${site}_severity.geojson`),
     features: join(root, 'data/outputs', `${site}_features.geojson`),
@@ -68,6 +71,7 @@ export function createApp({ root = resolve(HERE, '..'), site = 'taoyuan_hospital
     videos: join(dataDir, 'videos.json'),
     secret: join(dataDir, '.session-secret'),
     photos: join(dataDir, 'photos'),
+    tracks: join(dataDir, 'tracks'),
     module: (n) => join(root, `data/module${n}`),
   }
   // Windows 的 venv 在 Scripts/python.exe，且通常沒有 python3 指令
@@ -192,7 +196,7 @@ export function createApp({ root = resolve(HERE, '..'), site = 'taoyuan_hospital
     const w = b.walk
     if (!w || typeof w.startedAt !== 'string' || !Number.isFinite(w.startLat) || !Number.isFinite(w.startLng) || !Number.isFinite(w.startDistanceM)) {
       errs.push('缺少開始走訪的定位紀錄')
-    } else if (w.startDistanceM > WALK_START_RADIUS_M) {
+    } else if (!skipWalkCheck && w.startDistanceM > WALK_START_RADIUS_M) {
       errs.push(`開始位置距離路段 ${Math.round(w.startDistanceM)}m，需在 ${WALK_START_RADIUS_M}m 內`)
     }
     if (!int15(b.safety)) errs.push('safety 需為 1–5 整數')
@@ -247,7 +251,7 @@ export function createApp({ root = resolve(HERE, '..'), site = 'taoyuan_hospital
     }
   }
 
-  function validateVideo(b, user) {
+  async function validateVideo(b, user) {
     const errs = []
     const str = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max
     if (!str(b.fileName, 200)) errs.push('fileName 需為 1–200 字')
@@ -257,12 +261,48 @@ export function createApp({ root = resolve(HERE, '..'), site = 'taoyuan_hospital
     if (!str(b.storagePath, 500) || !b.storagePath.startsWith('videos/')) errs.push('storagePath 需在 videos/ 底下')
     if (!str(b.downloadUrl, 2000) || !b.downloadUrl.startsWith('https://')) errs.push('downloadUrl 需為 https 網址')
     if (b.note != null && (typeof b.note !== 'string' || b.note.length > 500)) errs.push('備註最多 500 字')
-    if (errs.length) throw new HttpError(400, errs.join('；'))
-    return {
-      id: randomUUID(), userId: user.id, recorderName: user.name, fileName: b.fileName, sizeBytes: b.sizeBytes,
-      contentType: b.contentType, note: b.note?.trim() || undefined, recordedAt: b.recordedAt,
-      uploadedAt: new Date().toISOString(), storagePath: b.storagePath, downloadUrl: b.downloadUrl, processing: 'pending',
+    // 拍攝的路段、來源（App 即時錄影／選擇檔案）、影片長度、自動選出的路段片段與 GPS 軌跡
+    if (b.segId != null && !(await segmentIds()).has(b.segId)) errs.push('segId 不存在')
+    if (b.source != null && !VIDEO_SOURCES.includes(b.source)) errs.push('source 需為 camera 或 file')
+    const dur = b.durationS
+    if (dur != null && !(Number.isFinite(dur) && dur >= 0 && dur <= 4 * 3600)) errs.push('durationS 需為 0–14400 秒')
+    const clip = b.clip
+    if (clip != null && !(Number.isFinite(clip.start) && Number.isFinite(clip.end) && clip.start >= 0 && clip.end > clip.start
+      && (dur == null || clip.end <= dur + 5))) errs.push('clip 需為影片內的時間區間')
+    const track = b.track ?? []
+    if (!Array.isArray(track) || track.length > MAX_TRACK_POINTS) errs.push(`track 最多 ${MAX_TRACK_POINTS} 點`)
+    else if (track.some((p) => !(Number.isInteger(p?.t) && p.t >= 0 && Number.isFinite(p.lat) && Number.isFinite(p.lng) && Number.isFinite(p.acc) && p.acc >= 0))) {
+      errs.push('track 格式錯誤')
     }
+    if (errs.length) throw new HttpError(400, errs.join('；'))
+    const r1 = (x) => Math.round(x * 10) / 10
+    const pts = track.map((p) => ({ t: p.t, lat: p.lat, lng: p.lng, acc: Math.round(p.acc) }))
+    // 地圖標示位置：片段中間的軌跡點（沒有片段就用整段軌跡的中間）
+    const inClip = clip ? pts.filter((p) => p.t / 1000 >= clip.start && p.t / 1000 <= clip.end) : pts
+    const mid = (inClip.length ? inClip : pts)[Math.floor((inClip.length || pts.length) / 2)]
+    return {
+      rec: {
+        id: randomUUID(), userId: user.id, recorderName: user.name, fileName: b.fileName, sizeBytes: b.sizeBytes,
+        contentType: b.contentType, note: b.note?.trim() || undefined, recordedAt: b.recordedAt,
+        uploadedAt: new Date().toISOString(), storagePath: b.storagePath, downloadUrl: b.downloadUrl, processing: 'pending',
+        segId: b.segId ?? undefined, source: b.source ?? 'file', durationS: dur != null ? r1(dur) : undefined,
+        clip: clip ? { start: r1(clip.start), end: r1(clip.end) } : undefined,
+        trackPoints: pts.length || undefined, where: mid ? { lat: mid.lat, lng: mid.lng } : undefined,
+      },
+      track: pts,
+    }
+  }
+  /** GPS 軌跡另存檔案（可能上千點），影片紀錄只記點數與代表位置 */
+  async function saveTrack(id, track) {
+    if (!track.length) return
+    await mkdir(P.tracks, { recursive: true })
+    await writeFile(join(P.tracks, `${id}.json`), JSON.stringify(track))
+  }
+  async function sendTrack(res, v) {
+    if (!v) throw new HttpError(404, '找不到這支影片')
+    const file = join(P.tracks, `${v.id}.json`)
+    if (!existsSync(file)) return send(res, 200, [])
+    return sendFile(res, file, 'application/json; charset=utf-8')
   }
 
   /** 照片轉 JPEG 回應：新資料是 photos/ 底下的檔案，舊資料（含 seed_demo）是 data URL */
@@ -383,11 +423,16 @@ export function createApp({ root = resolve(HERE, '..'), site = 'taoyuan_hospital
       if (b === 'videos' && !c) {
         if (m === 'GET') return send(res, 200, (await loadList(P.videos)).filter((x) => x.userId === user.id).reverse())
         if (m === 'POST') {
-          if (!canRecord(user.role)) throw new HttpError(403, '這個帳號沒有錄影上傳的權限')
-          const rec = validateVideo(await body(req), user)
+          // 志工與錄影人員都可以上傳影片（志工走訪時用 App 錄影）
+          if (!canRecord(user.role) && !canVolunteer(user.role)) throw new HttpError(403, '這個帳號還沒有開通')
+          const { rec, track } = await validateVideo(await body(req), user)
+          await saveTrack(rec.id, track)
           await serial(async () => { const list = await loadList(P.videos); list.push(rec); await saveList(P.videos, list) })
           return send(res, 201, rec)
         }
+      }
+      if (b === 'videos' && c && d === 'track' && m === 'GET') {
+        return sendTrack(res, (await loadList(P.videos)).find((x) => x.id === c && x.userId === user.id))
       }
     }
 
@@ -423,6 +468,7 @@ export function createApp({ root = resolve(HERE, '..'), site = 'taoyuan_hospital
     if (a === 'videos') {
       requireAdmin(req, url)
       if (m === 'GET' && !b) return send(res, 200, (await loadList(P.videos)).reverse())
+      if (m === 'GET' && b && c === 'track') return sendTrack(res, (await loadList(P.videos)).find((x) => x.id === b))
       if (m === 'PATCH' && b && !c) {
         const patch = await body(req)
         if (!PROCESSING.includes(patch.processing)) throw new HttpError(400, 'processing 不在允許清單')
@@ -529,7 +575,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
 
   // 雲端部署：DATA_DIR 指到掛載的 Cloud Storage，帳號、回饋、照片與計算結果都放這裡才不會在重新啟動時消失
   const dirs = env.DATA_DIR ? { dataDir: env.DATA_DIR, outDir: join(env.DATA_DIR, 'outputs') } : {}
-  const app = createApp({ pin, site, ...dirs })
+  // 本機測試：.env.local 設 SKIP_WALK_CHECK=1 時不檢查開始走訪的距離（雲端不要設）
+  const skipWalkCheck = env.SKIP_WALK_CHECK === '1'
+  if (skipWalkCheck) console.warn('⚠ 測試模式：不檢查開始走訪的距離（SKIP_WALK_CHECK=1）')
+  const app = createApp({ pin, site, ...dirs, skipWalkCheck })
   app.listen(port, '0.0.0.0', () => {
     console.log(`後台伺服器已啟動（Ctrl+C 停止）\n  本機：http://localhost:${port}/admin`)
     if (!tls) {

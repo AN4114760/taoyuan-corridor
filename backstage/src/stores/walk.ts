@@ -14,6 +14,8 @@ export interface WalkStart {
 
 /** 開始走一段路時，與路段的距離上限（公尺；伺服器也會檢查） */
 export const WALK_START_RADIUS_M = 50
+/** 本機測試用：backstage/.env.local 設 VITE_SKIP_WALK_CHECK=1 時不檢查距離，青蛙改為自動前進（伺服器另設 SKIP_WALK_CHECK=1） */
+export const SKIP_WALK_CHECK = import.meta.env.VITE_SKIP_WALK_CHECK === '1'
 
 const KEY = 'currentWalk'
 const restore = (): WalkStart | null => { try { return JSON.parse(sessionStorage.getItem(KEY) ?? 'null') } catch { return null } }

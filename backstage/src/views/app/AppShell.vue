@@ -1,5 +1,5 @@
 <script setup lang="ts">
-// App 外框：依帳號身分顯示底部分頁（志工：地圖；錄影：上傳；都有：兩個都顯示）
+// App 外框：依帳號身分顯示底部分頁（志工：地圖；開通的帳號都有「影片」）
 // 待開通（role 0）的帳號只看得到等待畫面與「我的」
 import { computed, ref } from 'vue'
 import { RouterLink, RouterView, useRoute } from 'vue-router'
@@ -13,7 +13,7 @@ const hideTabs = computed(() => route.meta.hideTabs === true)
 
 const tabs = computed(() => [
   ...(auth.isVolunteer ? [{ to: '/app/map', label: '地圖', icon: 'map' }] : []),
-  ...(auth.isRecorder ? [{ to: '/app/upload', label: '上傳', icon: 'upload' }] : []),
+  ...(auth.pending ? [] : [{ to: '/app/upload', label: '影片', icon: 'video' }]),
   ...(auth.pending ? [] : [{ to: '/app/records', label: '紀錄', icon: 'list' }]),
   { to: '/app/me', label: '我的', icon: 'user' },
 ])
@@ -21,6 +21,7 @@ const tabs = computed(() => [
 const ICON: Record<string, string> = {
   map: 'M9 4 3 6v14l6-2 6 2 6-2V4l-6 2-6-2Zm0 0v14m6-12v14',
   upload: 'M12 16V4m0 0-4 4m4-4 4 4M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3',
+  video: 'M15 10l5-3v10l-5-3M4 6h11v12H4z',
   list: 'M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01',
   user: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm-7 8a7 7 0 0 1 14 0',
 }
