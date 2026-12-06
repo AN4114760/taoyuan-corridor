@@ -3,15 +3,16 @@
 import { computed, ref } from 'vue'
 import { useRoute } from 'vue-router'
 
+import WalkTrackCard from '@/components/WalkTrackCard.vue'
 import { useData } from '@/stores/data'
-import { LEVEL_COLOR, LEVEL_LABEL, PARTICIPANT_GROUPS, type ParticipantGroup, type Segment } from '@/types'
+import { type Feedback, LEVEL_COLOR, LEVEL_LABEL, PARTICIPANT_GROUPS, type ParticipantGroup, type Segment } from '@/types'
 
 const data = useData()
 const route = useRoute()
 const open = ref<string | null>((route.query.seg as string) ?? null)
 const sortBy = ref<'safety' | 'count'>('safety')
 
-interface Entry { key: string; source: string; group: ParticipantGroup; safety: number; comfort: number; text: string; at: string; demo?: boolean }
+interface Entry { key: string; source: string; group: ParticipantGroup; safety: number; comfort: number; text: string; at: string; demo?: boolean; fb?: Feedback }
 interface Row { seg: Segment; entries: Entry[]; safety: number; comfort: number; byGroup: { g: ParticipantGroup; mean: number; n: number }[] }
 
 const mean = (xs: number[]) => Math.round((xs.reduce((s, x) => s + x, 0) / xs.length) * 10) / 10
@@ -21,7 +22,7 @@ const rows = computed<Row[]>(() => {
   const push = (id: string | null | undefined, e: Entry) => { if (id) by.set(id, [...(by.get(id) ?? []), e]) }
   for (const f of data.feedback) {
     if (f.status === 'rejected') continue
-    push(f.segId, { key: f.id, source: f.volunteerName || '志工', group: f.participantGroup, safety: f.safety, comfort: f.comfort, text: f.comment ?? '', at: f.createdAt, demo: f.demo })
+    push(f.segId, { key: f.id, source: f.volunteerName || '志工', group: f.participantGroup, safety: f.safety, comfort: f.comfort, text: f.comment ?? '', at: f.createdAt, demo: f.demo, fb: f })
   }
   data.walks.forEach((w, i) => push(w.segId, {
     key: `w${i}`, source: w.source === 'game' ? '模組三・遊戲' : '模組三・實走', group: w.participantGroup,
@@ -75,13 +76,16 @@ const quotes = (r: Row) => r.entries.filter((e) => e.text).slice(0, 2)
               </div>
               <table>
                 <tbody>
-                  <tr v-for="e in r.entries" :key="e.key">
-                    <td class="muted">{{ fmt(e.at) }}</td>
-                    <td>{{ e.source }} <span v-if="e.demo" class="chip demo">示範</span></td>
-                    <td>{{ PARTICIPANT_GROUPS[e.group] }}</td>
-                    <td>安全 {{ e.safety }}・舒適 {{ e.comfort }}</td>
-                    <td>{{ e.text }}</td>
-                  </tr>
+                  <template v-for="e in r.entries" :key="e.key">
+                    <tr>
+                      <td class="muted">{{ fmt(e.at) }}</td>
+                      <td>{{ e.source }} <span v-if="e.demo" class="chip demo">示範</span></td>
+                      <td>{{ PARTICIPANT_GROUPS[e.group] }}</td>
+                      <td>安全 {{ e.safety }}・舒適 {{ e.comfort }}</td>
+                      <td>{{ e.text }}</td>
+                    </tr>
+                    <tr v-if="e.fb?.walk?.durationS != null"><td colspan="5"><WalkTrackCard :f="e.fb" :seg="r.seg" /></td></tr>
+                  </template>
                 </tbody>
               </table>
             </td>

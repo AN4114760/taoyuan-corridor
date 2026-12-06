@@ -7,6 +7,7 @@ import CorridorMap from '@/components/CorridorMap.vue'
 import RotatableMap from '@/components/RotatableMap.vue'
 import { hasWebGL } from '@/lib/basemap'
 import { heading, startHeading, stopHeading } from '@/lib/heading'
+import { startMotion } from '@/lib/motion'
 import UiIcon from '@/components/UiIcon.vue'
 import { distanceToSegment } from '@/lib/geo'
 import { formatDistance, GEO_MESSAGE, useGeo, walkingUrl } from '@/lib/geolocation'
@@ -107,6 +108,8 @@ function centerOnMe() {
 
 function start() {
   if (!seg.value || !canStart.value) return
+  // 腳步感測：iPhone 只允許在點按當下要求權限，所以在這裡先呼叫（不等結果）
+  void startMotion()
   // 測試模式沒有定位時，以路段中心當作開始位置
   const at = pos.value ?? (SKIP_WALK_CHECK ? { ...seg.value.centroid, accuracy: 0 } : null)
   if (!at) return

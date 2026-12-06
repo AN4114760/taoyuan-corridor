@@ -136,5 +136,8 @@ export function mirrorScene(sc: Scene, length: number): Scene {
   }
 }
 
+/** 團隊設定的路名（OSM 路名可能與實際門牌不同）；沒有就回傳 undefined */
+export const sceneTitle = (segId: string) => TEAM_SCENES[segId]?.title
+
 /** 有團隊標注點的路段 id */
 export const TEAM_SEGMENTS = Object.keys(TEAM_SCENES)

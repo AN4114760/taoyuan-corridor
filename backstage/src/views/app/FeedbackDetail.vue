@@ -1,5 +1,6 @@
 <script setup lang="ts">
 // 單筆走訪回饋：內容、照片、審核狀態與研究團隊備註
+import { formatDuration } from '@/lib/walklog'
 import { onMounted, ref } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 
@@ -39,6 +40,7 @@ onMounted(async () => {
           <dt>送出時間</dt><dd>{{ fmt(rec.createdAt) }}</dd>
           <dt>路段</dt><dd>{{ data.segmentById.get(rec.segId) ? LEVEL_LABEL[data.segmentById.get(rec.segId)!.level] : '' }} <small class="muted">{{ rec.segId }}</small></dd>
           <template v-if="rec.walk"><dt>開始時距離</dt><dd>{{ formatDistance(rec.walk.startDistanceM) }}</dd></template>
+          <template v-if="rec.walk?.durationS != null"><dt>走訪時間</dt><dd>{{ formatDuration(rec.walk.durationS) }}<template v-if="rec.walk.distanceM != null">・{{ rec.walk.distanceM }} m</template></dd></template>
           <dt>身分</dt><dd>{{ PARTICIPANT_GROUPS[rec.participantGroup] }}</dd>
           <dt>安全感</dt><dd>{{ rec.safety }}（{{ SCALE[rec.safety - 1] }}）</dd>
           <dt>舒適度</dt><dd>{{ rec.comfort }}（{{ SCALE[rec.comfort - 1] }}）</dd>

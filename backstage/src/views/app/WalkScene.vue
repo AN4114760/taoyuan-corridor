@@ -18,6 +18,9 @@ import { useAuth } from '@/stores/auth'
 import { SITE_ID, useData } from '@/stores/data'
 import { SKIP_WALK_CHECK, useWalk } from '@/stores/walk'
 import { AlongTracker } from '@/lib/scene/track'
+import { follow } from '@/lib/scene/follow'
+import { detector, motionStatus, startMotion, stepCount } from '@/lib/motion'
+import { formatDuration, summarize } from '@/lib/walklog'
 import { CATEGORIES, type Category, LEVEL_COLOR, type Moment } from '@/types'
 
 const route = useRoute()
@@ -69,6 +72,12 @@ watch([pos, path], ([p, sp]) => {
   gpsQuality.value = r.quality
 }, { immediate: true })
 
+// 走訪經過時間（秒）
+const elapsedS = ref(0)
+const clock = window.setInterval(() => {
+  elapsedS.value = started.value ? Math.max(0, (Date.now() - Date.parse(started.value.startedAt)) / 1000) : 0
+}, 1000)
+
 // ---- 沿路紀錄 ----
 const moments = reactive<Moment[]>([])
 interface AnomalyDraft { category: Category; note: string; files: File[]; previews: string[]; lat: number; lng: number; along: number; hotspotId?: string }
@@ -109,7 +118,11 @@ watch(along, (a) => {
       checkInTimer = window.setTimeout(() => { checkIn.value = null }, 15000)
     }
   }
-  if (a >= length.value - 1.5 && !asked.has('finish')) { asked.add('finish'); openSheet('finish') }
+  if (a >= length.value - 1.5 && !asked.has('finish')) {
+    asked.add('finish')
+    if (live.value) walk.markFinished()
+    openSheet('finish')
+  }
 })
 
 // ---- 底部面板 ----
@@ -205,10 +218,19 @@ async function submit() {
       lat: a.lat, lng: a.lng, along: a.along, hotspotId: a.hotspotId,
     })))
     const p = here()
+    // 走訪紀錄：GPS 軌跡（含沿路位置）、走完的時間、距離、停留位置、腳步數
+    const finishedAt = w.finishedAt ?? new Date().toISOString()
+    const sp = path.value
+    const track = walk.track.map((q) => ({ ...q, s: sp ? Math.round(sp.project(q).s * 10) / 10 : undefined }))
+    const sum = summarize(track, w.startedAt, finishedAt)
     await data.submitFeedback({
       participantGroup: auth.user?.participantGroup ?? 'general', segId, lat: p.lat, lng: p.lng,
       safety: fin.safety, comfort: fin.comfort, comment: fin.comment.trim(), anomalies: payload, moments: [...moments],
-      walk: { startedAt: w.startedAt, startLat: w.startLat, startLng: w.startLng, startDistanceM: w.startDistanceM, startAccuracyM: w.startAccuracyM },
+      walk: {
+        startedAt: w.startedAt, startLat: w.startLat, startLng: w.startLng, startDistanceM: w.startDistanceM, startAccuracyM: w.startAccuracyM,
+        finishedAt, reachedEnd: !!w.finishedAt, durationS: sum.durationS, distanceM: sum.distanceM, stops: sum.stops,
+        steps: motionStatus.value === 'on' ? stepCount.value : undefined, track,
+      },
     })
     walk.finish()
     done.value = true
@@ -252,15 +274,21 @@ function tick(now: number) {
   const sc = scene.value, p = path.value, c = canvas.value
   if (!sc || !p || !c || !W) return
   // 前進：實地追 GPS（限速、平滑）；預覽用模擬定位（步行速度自動前進），走到未回答的標注點前會停下來等
-  let target = along.value
-  if (followGps.value && gpsTarget.value != null) target = Math.max(0, Math.min(length.value, gpsTarget.value))
-  else if (!followGps.value && !sheet.value && !mapFull.value) target = along.value + SIM_SPEED * dt
-  if (!followGps.value && nearHotspot.value) target = Math.min(target, nearHotspot.value.s - 1.8)
-  target = Math.min(target, length.value)
-  const vmax = followGps.value ? 1.6 : SIM_SPEED
-  const step = Math.max(-vmax * dt, Math.min(vmax * dt, target - along.value))
-  along.value = Math.max(0, along.value + step)
-  moving.value = Math.abs(step) > 0.02 * dt * 10
+  if (followGps.value) {
+    // 實地：腳步決定走／停與速度，GPS 校正位置（見 lib/scene/follow.ts）；沒有腳步感測就直接追 GPS
+    const steps = motionStatus.value === 'on' ? { walking: detector.walking(now), speed: detector.speed() } : null
+    const r = follow({ along: along.value, gps: gpsTarget.value, dt, length: length.value, steps })
+    along.value = r.along
+    moving.value = r.moving
+  } else {
+    let target = along.value
+    if (!sheet.value && !mapFull.value) target = along.value + SIM_SPEED * dt
+    if (nearHotspot.value) target = Math.min(target, nearHotspot.value.s - 1.8)
+    target = Math.min(target, length.value)
+    const step = Math.max(0, Math.min(SIM_SPEED * dt, target - along.value))
+    along.value = along.value + step
+    moving.value = step > 0.02 * dt * 10
+  }
   frogX.value += (avoidX(sc, along.value) - frogX.value) * Math.min(1, dt * 2.5)
   const ctx = c.getContext('2d')!
   hits = drawScene(ctx, sc, { W, H, t: now / 1000, along: along.value, frogX: frogX.value, moving: moving.value, length: length.value, pins: pins.value, near: nearHotspot.value?.id }, assets)
@@ -303,10 +331,17 @@ function initMap() {
   }).addTo(map)
   map.fitBounds(layer.getBounds(), { padding: [70, 70], maxZoom: 19 })
 }
+let trackLine: L.Polyline | null = null
 function updateMini() {
-  if (!me || !path.value || !mapFull.value) return
-  const ll = path.value.at(along.value)
+  if (!me || !path.value || !mapFull.value || !map) return
+  // 實地：青蛙標在真正的 GPS 位置，並畫出走過的軌跡
+  const ll = followGps.value && pos.value ? pos.value : path.value.at(along.value)
   me.setLatLng([ll.lat, ll.lng])
+  if (followGps.value) {
+    const pts = walk.track.filter((q) => q.acc <= 30).map((q) => [q.lat, q.lng] as [number, number])
+    if (!trackLine) trackLine = L.polyline(pts, { color: '#2563eb', weight: 4, opacity: 0.85 }).addTo(map)
+    else if (pts.length !== trackLine.getLatLngs().length) trackLine.setLatLngs(pts)
+  }
 }
 function toggleMap() {
   mapFull.value = !mapFull.value
@@ -332,7 +367,7 @@ onBeforeUnmount(() => {
   cancelAnimationFrame(raf)
   ro?.disconnect()
   map?.remove()
-  clearTimeout(toastTimer); clearTimeout(checkInTimer)
+  clearTimeout(toastTimer); clearTimeout(checkInTimer); clearInterval(clock)
 })
 </script>
 
@@ -374,7 +409,12 @@ onBeforeUnmount(() => {
     </header>
     <div v-show="!mapFull" class="mode" :class="{ live }">
       <template v-if="live && SKIP_WALK_CHECK"><UiIcon name="pin" :size="13" /> 測試模式・青蛙自動前進，可以送出</template>
-      <template v-else-if="live"><UiIcon name="pin" :size="13" /> 實地走訪・{{ geoStatus !== 'tracking' || !pos ? '定位中…' : gpsQuality === 'poor' ? `定位不穩（${Math.round(pos.accuracy)} m），青蛙先停一下` : `定位精度 ${Math.round(pos.accuracy)} m` }}</template>
+      <template v-else-if="live">
+        <UiIcon name="pin" :size="13" /> 實地走訪・{{ geoStatus !== 'tracking' || !pos ? '定位中…' : gpsQuality === 'poor' ? `定位不穩（${Math.round(pos.accuracy)} m）` : `定位精度 ${Math.round(pos.accuracy)} m` }}
+        <template v-if="motionStatus === 'on'">・{{ stepCount }} 步・{{ formatDuration(elapsedS) }}</template>
+        <button v-else-if="motionStatus === 'off'" class="motion-btn" @click="startMotion">讓青蛙跟著腳步</button>
+        <template v-else-if="motionStatus === 'denied'">・未允許動作感測，青蛙改跟著 GPS</template>
+      </template>
       <template v-else>預覽：模擬定位自動前進・不會送出</template>
     </div>
 
@@ -569,4 +609,5 @@ textarea { width: 100%; box-sizing: border-box; border: 1px solid #d1d5db; borde
 .err { color: #c0262d; }
 .done { text-align: center; display: flex; flex-direction: column; align-items: center; gap: 6px; }
 .done img { width: 120px; }
+.motion-btn { margin-left: 6px; border: 0; border-radius: 10px; padding: 2px 8px; background: #fff; color: #17692f; font-size: 12px; font-weight: 700; pointer-events: auto; }
 </style>

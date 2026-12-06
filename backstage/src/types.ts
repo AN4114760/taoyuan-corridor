@@ -100,8 +100,29 @@ export interface Feedback {
   demo?: boolean
   /** App 帳號（舊資料、假資料沒有） */
   userId?: string
-  /** 開始走這段路時的定位檢查（需在路段 50m 內） */
-  walk?: { startedAt: string; startLat: number; startLng: number; startDistanceM: number; startAccuracyM?: number }
+  /** 實地走訪紀錄：開始時的定位檢查（需在路段 50m 內）、走完的時間、距離、停留位置；GPS 軌跡另存（/api/feedback/:id/track） */
+  walk?: WalkRecord
+}
+
+/** 走訪中停留的位置（同一處 8m 內停 20 秒以上） */
+export interface WalkStopRec { lat: number; lng: number; startS: number; endS: number; durationS: number; along?: number }
+
+export interface WalkRecord {
+  startedAt: string
+  startLat: number
+  startLng: number
+  startDistanceM: number
+  startAccuracyM?: number
+  /** 走到路段終點（或按結束）的時間 */
+  finishedAt?: string
+  /** 青蛙有沒有真的走到終點（false 表示中途按結束） */
+  reachedEnd?: boolean
+  durationS?: number
+  distanceM?: number
+  steps?: number
+  stops?: WalkStopRec[]
+  /** GPS 軌跡點數（軌跡本身另存） */
+  trackPoints?: number
 }
 
 /** App 帳號身分：只有後台能改。0 待開通、1 志工回饋、2 錄影、3 志工＋錄影 */

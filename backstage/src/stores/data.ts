@@ -5,7 +5,8 @@ import { computed, ref } from 'vue'
 import { api } from '@/lib/api'
 import { nearestSegment } from '@/lib/geo'
 import { parseText, type RowError, validateDrive, validateWalk } from '@/lib/importer'
-import type { DriveDetection, Feedback, FeedbackStatus, Integrated, MapFeature, Moment, ParticipantGroup, Segment, WalkRating } from '@/types'
+import type { DriveDetection, Feedback, FeedbackStatus, Integrated, MapFeature, Moment, ParticipantGroup, Segment, WalkRating, WalkRecord } from '@/types'
+import type { WalkPoint } from '@/lib/walklog'
 
 type Geo = { type: string; coordinates: unknown }
 interface FC<P> { type: 'FeatureCollection'; metadata?: Record<string, unknown>; features: { geometry: Geo; properties: P }[] }
@@ -118,7 +119,7 @@ export const useData = defineStore('data', () => {
     safety: number; comfort: number; comment: string
     anomalies: { category: string; note: string; photos: string[]; lat?: number; lng?: number; along?: number; hotspotId?: string }[]
     moments?: Moment[]
-    walk: { startedAt: string; startLat: number; startLng: number; startDistanceM: number; startAccuracyM: number }
+    walk: WalkRecord & { startAccuracyM: number; track: WalkPoint[] }
   }) {
     return api<{ id: string }>('feedback', { method: 'POST', body: input, user: true })
   }

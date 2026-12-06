@@ -10,6 +10,7 @@ import { compressToDataUrl } from '@/lib/image'
 import { useAuth } from '@/stores/auth'
 import { useData } from '@/stores/data'
 import { useWalk } from '@/stores/walk'
+import { summarize } from '@/lib/walklog'
 import { CATEGORIES, type Category, LEVEL_COLOR, LEVEL_LABEL, PARTICIPANT_GROUPS, type ParticipantGroup } from '@/types'
 
 const route = useRoute()
@@ -79,7 +80,13 @@ async function submit() {
     await data.submitFeedback({
       participantGroup: group.value, segId, lat: here.lat, lng: here.lng, safety: safety.value, comfort: comfort.value,
       comment: comment.value.trim(), anomalies: payload,
-      walk: { startedAt: w.startedAt, startLat: w.startLat, startLng: w.startLng, startDistanceM: w.startDistanceM, startAccuracyM: w.startAccuracyM },
+      walk: (() => {
+        const finishedAt = new Date().toISOString()
+        const track = walk.track.map((q) => ({ ...q }))
+        const sum = summarize(track, w.startedAt, finishedAt)
+        return { startedAt: w.startedAt, startLat: w.startLat, startLng: w.startLng, startDistanceM: w.startDistanceM, startAccuracyM: w.startAccuracyM,
+          finishedAt, durationS: sum.durationS, distanceM: sum.distanceM, stops: sum.stops, track }
+      })(),
     })
     walk.finish()
     done.value = true

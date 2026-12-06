@@ -2,7 +2,8 @@
 import { ref } from 'vue'
 
 export type GeoStatus = 'idle' | 'locating' | 'tracking' | 'denied' | 'unavailable' | 'insecure'
-export interface GeoPos { lat: number; lng: number; accuracy: number }
+/** t：定位時間（毫秒，Date.now() 基準） */
+export interface GeoPos { lat: number; lng: number; accuracy: number; t?: number }
 
 export const GEO_MESSAGE: Partial<Record<GeoStatus, string>> = {
   locating: '定位中…',
@@ -20,9 +21,9 @@ function start() {
   if (watchId != null) navigator.geolocation.clearWatch(watchId)
   status.value = pos.value ? 'tracking' : 'locating'
   watchId = navigator.geolocation.watchPosition(
-    (p) => { pos.value = { lat: p.coords.latitude, lng: p.coords.longitude, accuracy: p.coords.accuracy }; status.value = 'tracking' },
+    (p) => { pos.value = { lat: p.coords.latitude, lng: p.coords.longitude, accuracy: p.coords.accuracy, t: p.timestamp || Date.now() }; status.value = 'tracking' },
     (e) => { status.value = e.code === e.PERMISSION_DENIED ? 'denied' : 'unavailable' },
-    { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 },
+    { enableHighAccuracy: true, maximumAge: 1000, timeout: 20000 },
   )
 }
 

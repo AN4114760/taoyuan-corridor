@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // 即時錄影：相機預覽 → 開始錄（可以提早，還沒走到路段也可以）→ 錄影中同步記錄 GPS 軌跡 →
 // 停止後依軌跡自動選出「人在路段上」的片段，可預覽、微調 → 上傳到 Firebase Storage，登記路段、片段與軌跡
+// 拍攝時固定橫向；畫面有導引虛線（人行道、路側設施放在右 2/3），左上角的小地圖與座標會一起錄進影片
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 
@@ -9,6 +10,9 @@ import { type Clip, clipWindow, fmtClock, ON_SEGMENT_M, pushTrackPoint, type Tra
 import { firebaseConfigured } from '@/lib/firebase'
 import { distanceToSegment } from '@/lib/geo'
 import { formatDistance, useGeo } from '@/lib/geolocation'
+import { lockLandscape, unlockOrientation } from '@/lib/orientation'
+import { drawOverlay } from '@/lib/overlay'
+import { sceneTitle } from '@/lib/scene/config'
 import { ensureFirebaseUser, uploadVideoFile } from '@/lib/videos'
 import { useData } from '@/stores/data'
 import { LEVEL_COLOR, LEVEL_LABEL } from '@/types'
@@ -38,13 +42,44 @@ async function openCamera() {
     stream = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false,
     })
-    if (live.value) live.value.srcObject = stream
+    if (live.value) { live.value.srcObject = stream; live.value.play().catch(() => { /* autoplay 規則：靜音影片通常允許 */ }) }
   } catch (e) {
     error.value = (e as Error).name === 'NotAllowedError' ? '相機權限被拒絕，請到手機設定允許瀏覽器使用相機' : `無法開啟相機：${(e as Error).message}`
   }
 }
 function closeCamera() { stream?.getTracks().forEach((t) => t.stop()); stream = null }
 onMounted(() => { if (firebaseConfigured) openCamera() })
+
+// ---- 合成畫面：相機影像＋左上角小地圖與座標（錄進影片）；導引虛線只顯示在螢幕上 ----
+const frame = ref<HTMLCanvasElement>()
+const frameAspect = ref(16 / 9)
+let drawRaf = 0
+const geom = computed(() => { try { return seg.value ? JSON.parse(seg.value.geometry) : null } catch { return null } })
+function drawFrame() {
+  drawRaf = requestAnimationFrame(drawFrame)
+  const v = live.value, c = frame.value
+  if (!v || !c || v.readyState < 2 || !v.videoWidth) return
+  if (c.width !== v.videoWidth || c.height !== v.videoHeight) {
+    c.width = v.videoWidth; c.height = v.videoHeight
+    frameAspect.value = v.videoWidth / v.videoHeight
+  }
+  const ctx = c.getContext('2d')!
+  ctx.drawImage(v, 0, 0, c.width, c.height)
+  drawOverlay(ctx, c.width, c.height, {
+    pos: pos.value, geometry: geom.value, segColor: seg.value ? LEVEL_COLOR[seg.value.level] : undefined,
+    track, title: seg.value ? `${sceneTitle(seg.value.id) ?? seg.value.road_name ?? '未命名道路'}・${seg.value.id.split('-').pop()}` : undefined,
+    now: new Date(), recording: phase.value === 'recording',
+  })
+}
+onMounted(() => { drawRaf = requestAnimationFrame(drawFrame) })
+
+// ---- 橫向：拍攝時鎖定橫向（iPhone App）；鎖不住時提示使用者轉向 ----
+const portrait = ref(false)
+const mq = window.matchMedia('(orientation: portrait)')
+const onOrient = () => { portrait.value = mq.matches }
+onOrient()
+mq.addEventListener('change', onOrient)
+watch(() => phase.value === 'preview' || phase.value === 'recording', (cam) => { if (cam) lockLandscape(); else unlockOrientation() }, { immediate: true })
 
 // 錄影時不讓螢幕關閉（關閉螢幕相機會停止）
 let wakeLock: { release(): Promise<void> } | null = null
@@ -66,10 +101,13 @@ const visited = ref(false) // 錄影中曾經走到路段上
 let timer = 0
 
 function startRec() {
-  if (!stream) return
+  if (!stream || portrait.value) return
   const mimeType = MIME.find((m) => MediaRecorder.isTypeSupported(m))
+  // 錄合成後的畫面（含小地圖與座標）；瀏覽器不支援 captureStream 時退回錄相機原始畫面
+  const c = frame.value as (HTMLCanvasElement & { captureStream?: (fps?: number) => MediaStream }) | undefined
+  const src = c?.captureStream && c.width ? c.captureStream(30) : stream
   try {
-    recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 1_500_000 })
+    recorder = new MediaRecorder(src, { mimeType, videoBitsPerSecond: 2_500_000 })
   } catch (e) { error.value = `這個瀏覽器不支援錄影：${(e as Error).message}`; return }
   chunks = []
   track.length = 0
@@ -187,6 +225,9 @@ window.addEventListener('beforeunload', warnLeave)
 onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', warnLeave)
   clearInterval(timer)
+  cancelAnimationFrame(drawRaf)
+  mq.removeEventListener('change', onOrient)
+  unlockOrientation()
   if (recorder?.state === 'recording') { recorder.onstop = null; recorder.stop() }
   closeCamera()
   keepAwake(false)
@@ -195,7 +236,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="rec-page">
+  <div class="rec-page" :class="{ shooting: phase === 'preview' || phase === 'recording' }">
     <header class="bar">
       <button class="back" aria-label="返回" @click="router.push(`/app/upload?seg=${encodeURIComponent(segId)}`)">‹</button>
       <div class="grow">
@@ -209,7 +250,24 @@ onBeforeUnmount(() => {
 
     <!-- 相機預覽／錄影中 -->
     <section v-show="phase === 'preview' || phase === 'recording'" class="cam">
-      <video ref="live" autoplay muted playsinline></video>
+      <video ref="live" class="src" autoplay muted playsinline></video>
+      <div class="frame" :style="{ aspectRatio: String(frameAspect), width: `min(100cqw, calc(100cqh * ${frameAspect}))` }">
+        <canvas ref="frame"></canvas>
+        <!-- 導引：人行道、路側設施盡量放在右 2/3（左 1/3 留給小地圖與座標）；只在螢幕上，不會錄進影片 -->
+        <div class="guide">
+          <i class="v"></i>
+          <i class="h"></i>
+          <span class="tip">人行道／路側設施放在這一側 →</span>
+        </div>
+      </div>
+      <button class="back float" aria-label="返回" @click="router.push(`/app/upload?seg=${encodeURIComponent(segId)}`)">‹</button>
+      <div v-if="portrait" class="rotate">
+        <svg viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="8" y="20" width="40" height="26" rx="4" /><path d="M44 8a14 14 0 0 1 12 12" /><path d="M56 12v8h-8" />
+        </svg>
+        <b>請把手機轉成橫向拍攝</b>
+        <span>橫向才拍得到整段人行道與路側設施</span>
+      </div>
       <div class="status">
         <span v-if="phase === 'recording'" class="recdot">● {{ fmtClock(elapsed) }}</span>
         <span class="geo" :class="{ ok: onSeg }">
@@ -220,9 +278,9 @@ onBeforeUnmount(() => {
         <span v-if="phase === 'recording' && visited" class="geo ok">已經過路段 ✓</span>
       </div>
       <div class="controls">
-        <p v-if="phase === 'preview'" class="hint">可以先開始錄，走過這段路後再停止，系統會依 GPS 自動選出路段片段</p>
+        <p v-if="phase === 'preview'" class="hint">可以先開始錄，走過這段路後再停止；系統會依 GPS 自動選出路段片段</p>
         <p v-else-if="elapsed > (MAX_MINUTES - 2) * 60" class="hint">即將達到 {{ MAX_MINUTES }} 分鐘上限，會自動停止</p>
-        <button v-if="phase === 'preview'" class="shutter" aria-label="開始錄影" :disabled="!!error" @click="startRec"><span></span></button>
+        <button v-if="phase === 'preview'" class="shutter" aria-label="開始錄影" :disabled="!!error || portrait" @click="startRec"><span></span></button>
         <button v-else class="shutter stop" aria-label="停止錄影" @click="stopRec"><span></span></button>
       </div>
     </section>
@@ -280,14 +338,26 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .rec-page { position: absolute; inset: 0; display: flex; flex-direction: column; background: #111; color: #fff; overflow-y: auto; }
-.bar { display: flex; align-items: center; gap: 10px; padding: calc(10px + env(safe-area-inset-top)) 12px 10px; background: rgba(0, 0, 0, .6); }
+.bar { flex-shrink: 0; display: flex; align-items: center; gap: 10px; padding: calc(10px + env(safe-area-inset-top)) 12px 10px; background: rgba(0, 0, 0, .6); }
 .back { width: 36px; height: 36px; border-radius: 50%; border: 0; background: rgba(255, 255, 255, .15); color: #fff; font-size: 24px; line-height: 1; padding: 0; }
 .block { display: block; opacity: .85; margin-top: 2px; }
 .pill { color: #fff; font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 8px; }
 .msg { margin: 10px 12px; }
-.cam { position: relative; flex: 1; min-height: 0; display: flex; }
-.cam video { width: 100%; height: 100%; object-fit: cover; background: #000; }
-.status { position: absolute; top: 10px; left: 10px; right: 10px; display: flex; flex-wrap: wrap; gap: 6px; }
+.cam { position: relative; flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; background: #000; }
+/* 相機原始影像只當作來源，畫面上顯示的是合成後的 canvas（iPhone 要讓 video 留在畫面上才會持續解碼） */
+.cam video.src { position: absolute; width: 2px; height: 2px; opacity: 0; pointer-events: none; }
+.cam { container-type: size; }
+.frame { position: relative; }
+.frame canvas { width: 100%; height: 100%; display: block; background: #000; }
+.guide { position: absolute; inset: 0; pointer-events: none; }
+.guide .v { position: absolute; top: 0; bottom: 0; left: 33.333%; border-left: 2px dashed rgba(255, 255, 255, .85); filter: drop-shadow(0 0 2px rgba(0, 0, 0, .7)); }
+.guide .h { position: absolute; left: 33.333%; right: 0; top: 66.666%; border-top: 2px dashed rgba(255, 255, 255, .55); filter: drop-shadow(0 0 2px rgba(0, 0, 0, .7)); }
+.guide .tip { position: absolute; left: calc(33.333% + 10px); bottom: 10px; font-size: 13px; font-weight: 700; background: rgba(0, 0, 0, .55); padding: 3px 9px; border-radius: 10px; }
+.rotate { position: absolute; inset: 0; z-index: 5; background: rgba(0, 0, 0, .82); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; text-align: center; padding: 20px; }
+.rotate b { font-size: 18px; }
+.rotate span { font-size: 14px; opacity: .85; }
+.back.float { position: absolute; z-index: 6; left: calc(8px + env(safe-area-inset-left)); bottom: calc(10px + env(safe-area-inset-bottom)); display: none; }
+.status { position: absolute; top: 10px; right: 10px; left: 40%; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
 .status span { background: rgba(0, 0, 0, .65); padding: 4px 10px; border-radius: 14px; font-size: 13px; font-weight: 600; }
 .recdot { color: #ff5a52; }
 .geo.ok { background: rgba(23, 105, 47, .9) !important; }
@@ -297,6 +367,16 @@ onBeforeUnmount(() => {
 .shutter span { width: 58px; height: 58px; border-radius: 50%; background: #e5322d; transition: all .2s; }
 .shutter.stop span { width: 30px; height: 30px; border-radius: 6px; }
 .shutter:disabled { opacity: .4; }
+/* 拍攝中（橫向）：隱藏上方標題列，快門移到右側，畫面盡量大 */
+@media (orientation: landscape) {
+  .rec-page.shooting { overflow: hidden; }
+  .rec-page.shooting .bar { display: none; }
+  .rec-page.shooting .back.float { display: block; }
+  .rec-page.shooting .cam { padding: 0 calc(110px + env(safe-area-inset-right)) 0 env(safe-area-inset-left); }
+  .rec-page.shooting .controls { left: auto; right: env(safe-area-inset-right); top: 0; bottom: 0; width: 110px; justify-content: center; padding: 0 8px; }
+  .rec-page.shooting .hint { font-size: 11px; padding: 4px 6px; }
+  .rec-page.shooting .status { right: calc(118px + env(safe-area-inset-right)); }
+}
 .review { display: flex; flex-direction: column; gap: 10px; padding: 0 0 20px; }
 .review video { width: 100%; max-height: 50vh; background: #000; }
 .review .card, .done { margin: 0 12px; color: var(--text); display: flex; flex-direction: column; gap: 8px; }

@@ -189,3 +189,21 @@ describe('錄影上傳紀錄', () => {
     expect(me.passwordHash).toBeUndefined()
   })
 })
+
+describe('實地走訪紀錄', () => {
+  it('走訪紀錄：時間、距離、停留位置存在回饋裡，GPS 軌跡另外取得（要 PIN）', async () => {
+    const track = [{ t: 0, lat: 24.977, lng: 121.269, acc: 6, s: 0 }, { t: 30000, lat: 24.9772, lng: 121.2691, acc: 5, s: 24.5 }]
+    const stops = [{ lat: 24.9771, lng: 121.269, startS: 5, endS: 40, durationS: 35, along: 10 }]
+    const w = { ...walk, finishedAt: '2026-11-27T10:03:20+08:00', reachedEnd: true, distanceM: 92, steps: 140, stops, track }
+    const r = await call('feedback', { method: 'POST', body: json({ ...good, walk: w }), token })
+    expect(r.status).toBe(201)
+    const { id } = await r.json()
+    const f = (await (await call('feedback', { pin: PIN })).json()).find((x: { id: string }) => x.id === id)
+    expect(f.walk).toMatchObject({ durationS: 200, distanceM: 92, steps: 140, reachedEnd: true, trackPoints: 2, stops: [{ durationS: 35, along: 10 }] })
+    expect(f.walk.track).toBeUndefined()
+    expect((await call(`feedback/${id}/track`)).status).toBe(401)
+    expect(await (await call(`feedback/${id}/track`, { pin: PIN })).json()).toEqual(track)
+    const bad = await call('feedback', { method: 'POST', body: json({ ...good, walk: { ...w, track: [{ t: -1, lat: 'x' }] } }), token })
+    expect(bad.status).toBe(400)
+  })
+})

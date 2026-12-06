@@ -3,6 +3,7 @@
 import { computed, reactive, ref } from 'vue'
 
 import UiIcon from '@/components/UiIcon.vue'
+import WalkTrackCard from '@/components/WalkTrackCard.vue'
 import { photoUrl } from '@/lib/api'
 import { useData } from '@/stores/data'
 import { CATEGORIES, type Feedback, FEEDBACK_STATUS, type FeedbackStatus, LEVEL_COLOR, LEVEL_LABEL, PARTICIPANT_GROUPS } from '@/types'
@@ -74,6 +75,7 @@ async function decide(f: Feedback, s: FeedbackStatus) {
         <span class="muted">{{ f.volunteerName || '匿名' }}・{{ PARTICIPANT_GROUPS[f.participantGroup] }}・{{ fmt(f.createdAt) }}</span>
       </header>
       <p class="feel">安全感 <b>{{ f.safety }}</b>・舒適度 <b>{{ f.comfort }}</b><span v-if="f.comment">｜{{ f.comment }}</span></p>
+      <WalkTrackCard v-if="f.walk?.durationS != null" :f="f" :seg="data.segmentById.get(f.segId)" />
 
       <div v-for="(a, ai) in f.anomalies" :key="ai" class="anomaly">
         <div><span class="chip">{{ label(a.category) }}</span> <span v-if="a.note">{{ a.note }}</span></div>

@@ -188,6 +188,22 @@ export function createApp({ root = resolve(HERE, '..'), site = 'taoyuan_hospital
   }
   const validPassword = (pw) => typeof pw === 'string' && pw.length >= 6 && pw.length <= 64
 
+  /** 走訪時間以伺服器能驗證的時間為準：開始時間到走完（沒有就用現在），上限 4 小時 */
+  function walkExtras(w, track, stops) {
+    const start = Date.parse(w.startedAt)
+    const end = w.finishedAt ? Date.parse(w.finishedAt) : Date.now()
+    const durationS = Number.isFinite(start) ? Math.round(Math.min(Math.max(0, end - start), 4 * 3600e3) / 1000) : undefined
+    const r1 = (x) => Math.round(x * 10) / 10
+    return {
+      finishedAt: w.finishedAt ?? undefined, reachedEnd: w.reachedEnd === true ? true : w.reachedEnd === false ? false : undefined,
+      durationS, distanceM: Number.isFinite(w.distanceM) ? Math.round(w.distanceM) : undefined,
+      steps: Number.isFinite(w.steps) ? Math.round(w.steps) : undefined,
+      stops: stops.length ? stops.map((x) => ({ lat: x.lat, lng: x.lng, startS: Math.round(x.startS), endS: Math.round(x.endS),
+        durationS: Math.round(x.durationS), along: Number.isFinite(x.along) ? r1(x.along) : undefined })) : undefined,
+      trackPoints: track.length || undefined,
+    }
+  }
+
   async function validateFeedback(b, user) {
     const errs = []
     const int15 = (v) => Number.isInteger(v) && v >= 1 && v <= 5
@@ -199,6 +215,16 @@ export function createApp({ root = resolve(HERE, '..'), site = 'taoyuan_hospital
     } else if (!skipWalkCheck && w.startDistanceM > WALK_START_RADIUS_M) {
       errs.push(`開始位置距離路段 ${Math.round(w.startDistanceM)}m，需在 ${WALK_START_RADIUS_M}m 內`)
     }
+    // 走訪紀錄（新版 App 才有）：GPS 軌跡、走完時間、距離、停留位置
+    const wTrack = w?.track ?? []
+    if (!Array.isArray(wTrack) || wTrack.length > MAX_TRACK_POINTS) errs.push(`走訪軌跡最多 ${MAX_TRACK_POINTS} 點`)
+    else if (wTrack.some((p) => !(Number.isInteger(p?.t) && p.t >= 0 && Number.isFinite(p.lat) && Number.isFinite(p.lng) && Number.isFinite(p.acc) && p.acc >= 0
+      && (p.s == null || Number.isFinite(p.s))))) errs.push('走訪軌跡格式錯誤')
+    if (w?.finishedAt != null && !(typeof w.finishedAt === 'string' && Number.isFinite(Date.parse(w.finishedAt)))) errs.push('finishedAt 格式錯誤')
+    const wStops = w?.stops ?? []
+    if (!Array.isArray(wStops) || wStops.length > 200 || wStops.some((x) => !(Number.isFinite(x?.lat) && Number.isFinite(x?.lng)
+      && Number.isFinite(x.startS) && Number.isFinite(x.endS) && Number.isFinite(x.durationS)))) errs.push('停留位置格式錯誤')
+    for (const k of ['distanceM', 'steps']) if (w?.[k] != null && !(Number.isFinite(w[k]) && w[k] >= 0)) errs.push(`${k} 需為非負數`)
     if (!int15(b.safety)) errs.push('safety 需為 1–5 整數')
     if (!int15(b.comfort)) errs.push('comfort 需為 1–5 整數')
     if (!(await segmentIds()).has(b.segId)) errs.push('segId 不存在')
@@ -246,6 +272,7 @@ export function createApp({ root = resolve(HERE, '..'), site = 'taoyuan_hospital
         startedAt: w.startedAt, startLat: w.startLat, startLng: w.startLng,
         startDistanceM: Math.round(w.startDistanceM * 10) / 10,
         startAccuracyM: Number.isFinite(w.startAccuracyM) ? Math.round(w.startAccuracyM) : undefined,
+        ...walkExtras(w, wTrack, wStops),
       },
       status: 'new',
     }
@@ -490,14 +517,24 @@ export function createApp({ root = resolve(HERE, '..'), site = 'taoyuan_hospital
       if (m === 'POST' && !b) {
         const user = await requireUser(req, url)
         if (!canVolunteer(user.role)) throw new HttpError(403, '這個帳號沒有志工回饋的權限')
-        const rec = await validateFeedback(await body(req), user)
+        const input = await body(req)
+        const rec = await validateFeedback(input, user)
         await savePhotos(rec)
+        // GPS 軌跡另存檔案（可能上千點）：tracks/walk-<回饋 id>.json
+        await saveTrack(`walk-${rec.id}`, (input.walk?.track ?? []).map((p) => ({
+          t: p.t, lat: p.lat, lng: p.lng, acc: Math.round(p.acc), ...(p.s != null ? { s: Math.round(p.s * 10) / 10 } : {}),
+        })))
         await serial(async () => { const list = await loadFeedback(); list.push(rec); await saveFeedback(list) })
         return send(res, 201, { id: rec.id })
       }
       requireAdmin(req, url)
       if (m === 'GET' && !b) return send(res, 200, (await loadFeedback()).map(publicView))
       if (m === 'GET' && c === 'photo') return sendPhoto(res, (await loadFeedback()).find((x) => x.id === b), d, e)
+      if (m === 'GET' && c === 'track') {
+        const f = (await loadFeedback()).find((x) => x.id === b)
+        if (!f) throw new HttpError(404, '找不到這筆回饋')
+        return sendTrack(res, { id: `walk-${f.id}` })
+      }
       if (m === 'PATCH' && b && !c) {
         const patch = await body(req)
         if (!STATUSES.includes(patch.status)) throw new HttpError(400, 'status 需為 new、confirmed 或 rejected')
